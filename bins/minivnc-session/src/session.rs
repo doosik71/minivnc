@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group, setsid, test_kill_process};
 
 /// The default xstartup: the desktop, which ends the session when the
 /// user logs off.
@@ -133,7 +133,7 @@ pub fn main(args: Vec<String>, usage: &str) -> ExitCode {
     let result = match cmd {
         Cmd::List => list(),
         Cmd::Kill(display) => kill(display),
-        Cmd::Start(s) if s.supervise => supervise(&s),
+        Cmd::Start(s) if s.supervise => detach().and_then(|()| supervise(&s)),
         Cmd::Start(s) => start(s),
     };
     match result {
@@ -315,8 +315,9 @@ fn start(mut s: Start) -> io::Result<()> {
         return supervise(&s);
     }
 
-    // The detached supervisor: this program again, in its own process
-    // group so that the terminal's signals do not reach the session.
+    // The detached supervisor: this program again, which puts itself in
+    // its own session (`detach`) so that the terminal's signals do not
+    // reach the session and nothing in it shares our terminal.
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     args.retain(|a| a != "-otp");
     if let Some(dash) = args.iter().position(|a| a == "--") {
@@ -332,8 +333,7 @@ fn start(mut s: Start) -> io::Result<()> {
             .args(&args)
             .stdin(Stdio::null())
             .stdout(out.try_clone()?)
-            .stderr(out)
-            .process_group(0),
+            .stderr(out),
     )?;
     // The supervisor's errors, and those of Xvfb and the server, are in
     // the log, not on this terminal: show what this attempt wrote there.
@@ -424,6 +424,23 @@ fn terminate(child: &mut Child, group: bool) {
         } else {
             kill_process(pid, Signal::TERM)
         };
+    }
+}
+
+/// Puts the supervisor, and so the whole session, in a session of its own
+/// with no controlling terminal, as TurboVNC `vncserver` does by
+/// daemonising. Without this the session's processes keep the terminal
+/// `minivnc-session` was started from: an interactive shell among them
+/// (VS Code extensions run `bash -lic` to read the environment) takes the
+/// terminal with `tcsetpgrp`, and since the session is a background
+/// process group, SIGTTOU stops the whole desktop.
+fn detach() -> io::Result<()> {
+    // `start` spawns us without a process group of our own, so we are not
+    // a group leader and this cannot fail; run by hand from a shell it
+    // can, and then there is nothing to detach from.
+    match setsid() {
+        Ok(_) | Err(rustix::io::Errno::PERM) => Ok(()),
+        Err(e) => Err(io::Error::from(e)),
     }
 }
 
