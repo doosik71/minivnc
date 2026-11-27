@@ -2,6 +2,7 @@
 //! TLS mid-handshake, and the TurboVNC viewer's certificate checks
 //! (`CSecurityTLS.java`).
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
@@ -22,12 +23,59 @@ use crate::{ClientError, ConnectOptions, Result};
 /// A connection to the server; clones share it, so one thread can read
 /// while others write. Writes are never interleaved. After
 /// [`Transport::start_tls`] everything goes through TLS.
+///
+/// The TLS session works on memory buffers ([`Wire`]): the socket is read
+/// and written outside its lock, which is held only to encrypt or
+/// decrypt. A reader waiting for the rest of a TLS record therefore does
+/// not hold up writers (such as key events sent while a large update
+/// arrives). One thread reads at a time.
 #[derive(Clone)]
 pub struct Stream(Arc<Inner>);
 
 struct Inner {
     tcp: TcpStream,
-    tls: Mutex<Option<SslStream<TcpStream>>>,
+    tls: Mutex<Option<SslStream<Wire>>>,
+    /// Held while bytes are written to the socket, so that writes go out
+    /// whole and TLS records in the order they were made. Taken before
+    /// `tls`, never while holding it.
+    send: Mutex<()>,
+}
+
+/// The TLS session's side of the socket: bytes read from the socket and
+/// not yet decrypted, and bytes encrypted and not yet written to it.
+#[derive(Default)]
+struct Wire {
+    incoming: VecDeque<u8>,
+    outgoing: Vec<u8>,
+    /// The socket reached end of stream.
+    eof: bool,
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.incoming.is_empty() && !self.eof {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.incoming.read(buf)
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.outgoing.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Socket reads go through a buffer of this size.
+const READ_CHUNK: usize = 32 * 1024;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Stream {
@@ -35,6 +83,7 @@ impl Stream {
         Self(Arc::new(Inner {
             tcp,
             tls: Mutex::new(None),
+            send: Mutex::new(()),
         }))
     }
 
@@ -48,8 +97,64 @@ impl Stream {
         self.0.tcp.shutdown(Shutdown::Both)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<SslStream<TcpStream>>> {
-        self.0.tls.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Option<SslStream<Wire>>> {
+        lock(&self.0.tls)
+    }
+
+    /// Writes what the TLS session has produced (for a reader: alerts,
+    /// key update replies) to the socket.
+    fn send_tls_output(&self) -> io::Result<()> {
+        let _send = lock(&self.0.send);
+        let out = match self.lock().as_mut() {
+            Some(s) => std::mem::take(&mut s.get_mut().outgoing),
+            None => return Ok(()),
+        };
+        (&self.0.tcp).write_all(&out)
+    }
+
+    /// Reads from the socket, without any lock held, into the TLS
+    /// session's buffer.
+    fn receive_tls_input(&self) -> io::Result<()> {
+        let mut chunk = [0; READ_CHUNK];
+        let n = (&self.0.tcp).read(&mut chunk)?;
+        let mut tls = self.lock();
+        let wire = tls.as_mut().expect("TLS started").get_mut();
+        if n == 0 {
+            wire.eof = true;
+        }
+        wire.incoming.extend(&chunk[..n]);
+        Ok(())
+    }
+}
+
+/// Repeats a handshake `step` (`connect` or `accept`) over `tcp` until
+/// the handshake is done.
+/// Nothing else uses the connection meanwhile.
+fn handshake(
+    tcp: &TcpStream,
+    s: &mut SslStream<Wire>,
+    step: impl Fn(&mut SslStream<Wire>) -> std::result::Result<(), openssl::ssl::Error>,
+) -> io::Result<()> {
+    let failed = |e: &dyn std::fmt::Display| io::Error::other(format!("TLS handshake failed: {e}"));
+    loop {
+        let result = step(s);
+        // Alerts too go out before giving up.
+        let out = std::mem::take(&mut s.get_mut().outgoing);
+        let mut tcp = tcp;
+        tcp.write_all(&out)?;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if e.code() == ErrorCode::WANT_READ && !s.get_ref().eof => {
+                let mut chunk = [0; READ_CHUNK];
+                let n = tcp.read(&mut chunk)?;
+                let wire = s.get_mut();
+                if n == 0 {
+                    wire.eof = true;
+                }
+                wire.incoming.extend(&chunk[..n]);
+            }
+            Err(e) => return Err(failed(&e)),
+        }
     }
 }
 
@@ -64,9 +169,8 @@ impl Transport for Stream {
     fn start_tls(&mut self, ssl: Ssl) -> io::Result<Vec<X509>> {
         let mut tls = self.lock();
         assert!(tls.is_none(), "TLS started twice");
-        let mut s = SslStream::new(ssl, self.0.tcp.try_clone()?).map_err(io::Error::other)?;
-        s.connect()
-            .map_err(|e| io::Error::other(format!("TLS handshake failed: {e}")))?;
+        let mut s = SslStream::new(ssl, Wire::default()).map_err(io::Error::other)?;
+        handshake(&self.0.tcp, &mut s, SslStream::connect)?;
         let chain = s
             .ssl()
             .peer_cert_chain()
@@ -85,11 +189,8 @@ fn ssl_io_error(e: openssl::ssl::Error) -> io::Error {
 }
 
 impl Read for Stream {
-    /// With TLS, waits for data without holding the lock, so writers are
-    /// not held up by a reader waiting for the server. (A TLS record
-    /// without application data, such as a TLS 1.3 key update, still
-    /// makes `SSL_read` wait for the next one with the lock held: the safe
-    /// API cannot clear `SSL_MODE_AUTO_RETRY`.)
+    /// With TLS, decrypts what has arrived; when that is not a whole
+    /// record, waits for more from the socket with no lock held.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut tls = self.lock();
@@ -97,27 +198,28 @@ impl Read for Stream {
                 drop(tls);
                 return (&self.0.tcp).read(buf);
             };
-            if s.ssl().pending() == 0 {
-                drop(tls);
-                // Returns at end of stream too; SSL_read then reports it.
-                self.0.tcp.peek(&mut [0])?;
-                tls = self.lock();
+            let result = tls_read(s, buf);
+            let has_output = !s.get_ref().outgoing.is_empty();
+            drop(tls);
+            if has_output {
+                self.send_tls_output()?;
             }
-            if let Some(n) = tls_read(tls.as_mut().expect("TLS started"), buf)? {
+            if let Some(n) = result? {
                 return Ok(n);
             }
+            self.receive_tls_input()?;
         }
     }
 }
 
-/// One `SSL_read` after the socket became readable: `None` if OpenSSL
-/// asks to try again.
-fn tls_read(s: &mut SslStream<TcpStream>, buf: &mut [u8]) -> io::Result<Option<usize>> {
+/// One `SSL_read` on what has been received: `None` if it needs more.
+fn tls_read(s: &mut SslStream<Wire>, buf: &mut [u8]) -> io::Result<Option<usize>> {
     match s.ssl_read(buf) {
         Ok(n) => Ok(Some(n)),
         Err(e) if e.code() == ErrorCode::ZERO_RETURN => Ok(Some(0)),
         Err(e) if e.code() == ErrorCode::SYSCALL && e.io_error().is_none() => Ok(Some(0)),
-        Err(e) if e.code() == ErrorCode::WANT_READ && e.io_error().is_none() => Ok(None),
+        Err(e) if e.code() == ErrorCode::WANT_READ && s.get_ref().eof => Ok(Some(0)),
+        Err(e) if e.code() == ErrorCode::WANT_READ => Ok(None),
         Err(e) => Err(ssl_io_error(e)),
     }
 }
@@ -129,11 +231,20 @@ impl Write for Stream {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let _send = lock(&self.0.send);
         let mut tls = self.lock();
-        match tls.as_mut() {
-            Some(s) => s.write_all(buf),
-            None => (&self.0.tcp).write_all(buf),
-        }
+        let out = match tls.as_mut() {
+            Some(s) => {
+                s.write_all(buf)?;
+                std::mem::take(&mut s.get_mut().outgoing)
+            }
+            None => {
+                drop(tls);
+                return (&self.0.tcp).write_all(buf);
+            }
+        };
+        drop(tls);
+        (&self.0.tcp).write_all(&out)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -344,4 +455,88 @@ fn save_cert(path: &Path, cert: &X509Ref) -> Result<()> {
         .open(path)?
         .write_all(&pem)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use openssl::dh::Dh;
+
+    use super::*;
+
+    fn anon_server_ssl() -> Ssl {
+        let mut b = SslContext::builder(SslMethod::tls_server()).unwrap();
+        b.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        b.set_tmp_dh(&Dh::get_2048_256().unwrap()).unwrap();
+        b.set_cipher_list("aNULL").unwrap();
+        b.set_security_level(0);
+        Ssl::new(&b.build()).unwrap()
+    }
+
+    /// Reads `n` decrypted bytes on the server side.
+    fn server_read(tcp: &TcpStream, s: &mut SslStream<Wire>, n: usize) -> Vec<u8> {
+        let mut out = vec![0; n];
+        let mut got = 0;
+        while got < n {
+            match s.ssl_read(&mut out[got..]) {
+                Ok(k) => got += k,
+                Err(e) if e.code() == ErrorCode::WANT_READ => {
+                    let mut chunk = [0; 4096];
+                    let k = (&mut &*tcp).read(&mut chunk).unwrap();
+                    assert!(k > 0, "client closed the connection");
+                    s.get_mut().incoming.extend(&chunk[..k]);
+                }
+                Err(e) => panic!("server read failed: {e}"),
+            }
+        }
+        out
+    }
+
+    /// A key event sent while the reader waits for the rest of a TLS
+    /// record must not wait for that record.
+    #[test]
+    fn writes_go_out_while_a_read_waits_for_a_record() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut s = SslStream::new(anon_server_ssl(), Wire::default()).unwrap();
+            handshake(&tcp, &mut s, SslStream::accept).unwrap();
+            s.write_all(b"update").unwrap();
+            let record = std::mem::take(&mut s.get_mut().outgoing);
+            // Part of the record now, the rest once the key arrives.
+            (&tcp).write_all(&record[..8]).unwrap();
+            assert_eq!(server_read(&tcp, &mut s, 3), b"key");
+            (&tcp).write_all(&record[8..]).unwrap();
+            // Keep the connection open until the client is done.
+            let _ = (&tcp).read(&mut [0]);
+        });
+
+        let mut client = Stream::new(TcpStream::connect(addr).unwrap());
+        client.start_tls(new_ssl(true).unwrap()).unwrap();
+        let mut reader = client.clone();
+        let read = thread::spawn(move || {
+            let mut buf = [0; 16];
+            let n = reader.read(&mut buf).unwrap();
+            buf[..n].to_vec()
+        });
+        // Let the reader get the start of the record.
+        thread::sleep(Duration::from_millis(200));
+        let (done, written) = mpsc::channel();
+        let mut writer = client.clone();
+        thread::spawn(move || {
+            writer.write_all(b"key").unwrap();
+            let _ = done.send(());
+        });
+        written
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the write waited for the reader");
+        assert_eq!(read.join().unwrap(), b"update");
+        client.shutdown().unwrap();
+        server.join().unwrap();
+    }
 }
