@@ -194,19 +194,35 @@ impl Framebuffer {
         if !self.contains(rect) {
             return Err(CodecError::RectOutOfBounds(rect));
         }
-        let mut pixel = Vec::new();
-        write_pixel(
-            &mut pixel,
-            value,
-            self.bytes_per_pixel(),
-            self.format.big_endian,
-        );
-        for y in rect.y..rect.y + rect.h {
-            let start = self.offset(rect.x, y);
-            let end = start + usize::from(rect.w) * pixel.len();
-            for chunk in self.data[start..end].chunks_exact_mut(pixel.len()) {
-                chunk.copy_from_slice(&pixel);
+        let bpp = self.bytes_per_pixel();
+        let row_len = usize::from(rect.w) * bpp;
+        if row_len == 0 || rect.h == 0 {
+            return Ok(());
+        }
+        let mut pixel = Vec::with_capacity(bpp);
+        write_pixel(&mut pixel, value, bpp, self.format.big_endian);
+        // Fill the first row with a chunk size the compiler knows, then
+        // copy that row over the others: a memcpy a row instead of one a
+        // pixel, which a runtime chunk size cannot vectorise.
+        let first = self.offset(rect.x, rect.y);
+        let row = &mut self.data[first..first + row_len];
+        match pixel[..] {
+            [a, b, c, d] => {
+                for chunk in row.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&[a, b, c, d]);
+                }
             }
+            [a, b] => {
+                for chunk in row.chunks_exact_mut(2) {
+                    chunk.copy_from_slice(&[a, b]);
+                }
+            }
+            [a] => row.fill(a),
+            _ => unreachable!("1, 2 or 4 bytes per pixel"),
+        }
+        for y in 1..rect.h {
+            let start = self.offset(rect.x, rect.y + y);
+            self.data.copy_within(first..first + row_len, start);
         }
         Ok(())
     }
@@ -238,6 +254,25 @@ mod tests {
         }
         assert_eq!(pack_rgb(&RGB565_BE, [255, 255, 255]), 0xFFFF);
         assert_eq!(pack_rgb(&RGB565_BE, [255, 0, 0]), 0xF800);
+    }
+
+    /// `fill_rect` fills the first row and copies it over the others, so a
+    /// rectangle of several rows must not reach outside itself.
+    #[test]
+    fn fill_rect_touches_only_the_rectangle() {
+        for format in [RGB888, RGB565_BE] {
+            let mut fb = Framebuffer::new(7, 5, format);
+            let rect = Rect::new(2, 1, 3, 3);
+            let value = pack_rgb(&format, [200, 100, 50]);
+            fb.fill_rect(rect, value).unwrap();
+            for y in 0..5 {
+                for x in 0..7 {
+                    let inside = (2..5).contains(&x) && (1..4).contains(&y);
+                    let expected = if inside { value } else { 0 };
+                    assert_eq!(fb.pixel(x, y), expected, "{format:?} ({x}, {y})");
+                }
+            }
+        }
     }
 
     #[test]
