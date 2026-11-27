@@ -115,6 +115,75 @@ struct Shown {
 /// How many frames' damage is kept for buffers presented that long ago.
 const DAMAGE_HISTORY: usize = 3;
 
+/// How often the drawing times are logged (at debug level).
+const RENDER_REPORT: Duration = Duration::from_secs(5);
+
+/// Drawing times since the last report: where `render` spends its time.
+#[derive(Default)]
+struct RenderStats {
+    since: Option<Instant>,
+    frames: u32,
+    partial: u32,
+    pixels: u64,
+    buffer: Duration,
+    lock: Duration,
+    copy: Duration,
+    present: Duration,
+    max: Duration,
+}
+
+/// One frame's times, in the order `render` spends them.
+struct FrameTimes {
+    /// Resizing and getting the softbuffer buffer.
+    buffer: Duration,
+    /// Waiting for the screen lock the connection thread also takes.
+    lock: Duration,
+    /// Copying (and scaling) pixels into the buffer.
+    copy: Duration,
+    /// Handing the buffer to the window system.
+    present: Duration,
+}
+
+impl RenderStats {
+    /// Adds a frame that drew `pixels` remote-screen pixels.
+    fn record(&mut self, partial: bool, pixels: usize, t: FrameTimes) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        self.frames += 1;
+        self.partial += u32::from(partial);
+        self.pixels += pixels as u64;
+        self.buffer += t.buffer;
+        self.lock += t.lock;
+        self.copy += t.copy;
+        self.present += t.present;
+        self.max = self.max.max(t.buffer + t.lock + t.copy + t.present);
+        let elapsed = now - since;
+        if elapsed < RENDER_REPORT {
+            return;
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(self.frames);
+        let secs = elapsed.as_secs_f64();
+        debug!(
+            "render: {:.1} frames/s ({} partial), {:.1} Mpixels/s drawn, \
+             per frame: buffer {:.2} ms, lock {:.2} ms, copy {:.2} ms, present {:.2} ms, \
+             max {:.2} ms, busy {:.1}%",
+            f64::from(self.frames) / secs,
+            self.partial,
+            self.pixels as f64 / secs / 1e6,
+            ms(self.buffer),
+            ms(self.lock),
+            ms(self.copy),
+            ms(self.present),
+            self.max.as_secs_f64() * 1000.0,
+            (self.buffer + self.lock + self.copy + self.present).as_secs_f64() / secs * 100.0,
+        );
+        *self = Self {
+            since: Some(now),
+            ..Self::default()
+        };
+    }
+}
+
 /// The part of remote rectangle `r` the window shows, as remote
 /// coordinates `(x0, y0, x1, y1)`.
 fn visible(r: Rect, s: &Shown) -> Option<(usize, usize, usize, usize)> {
@@ -178,6 +247,7 @@ struct App {
     /// (newest first; `None` for a full redraw).
     shown: Option<Shown>,
     history: VecDeque<Option<Vec<Rect>>>,
+    render_stats: RenderStats,
     /// Server extensions confirmed so far.
     qemu_keys: bool,
     ext_mouse_buttons: bool,
@@ -543,15 +613,18 @@ impl App {
         };
         self.clamp_offset(l);
         let content = self.content();
+        let started = Instant::now();
         let surface = self.surface.as_mut().expect("created with the window");
         surface.resize(w, h)?;
         let mut buf = surface.buffer_mut()?;
         let (w, h) = (size.width as usize, size.height as usize);
         let (vw, vh) = (l.view.0 as usize, l.view.1 as usize);
         let (ox, oy) = (self.offset.0 as usize, self.offset.1 as usize);
+        let buffered = Instant::now();
         // The screen may already have a new size the window has not heard
         // of yet; it is what gets drawn.
         let mut screen = self.screen.lock();
+        let locked = Instant::now();
         let (rw, rh) = (usize::from(screen.width), usize::from(screen.height));
         let damage = std::mem::take(&mut screen.damage);
         let (cw, ch) = (content.0 as usize, content.1 as usize);
@@ -579,10 +652,12 @@ impl App {
         {
             let older = self.history.iter().take(since).flatten().flatten();
             let mut presented = Vec::new();
+            let mut pixels = 0;
             for &r in damage.iter().chain(older) {
                 let Some((x0, y0, x1, y1)) = visible(r, &shown) else {
                     continue;
                 };
+                pixels += (x1 - x0) * (y1 - y0);
                 for y in y0..y1 {
                     let row = (y - oy) * w;
                     buf[row + x0 - ox..row + x1 - ox]
@@ -596,10 +671,19 @@ impl App {
                 });
             }
             drop(screen);
+            let copied = Instant::now();
             self.history.push_front(Some(damage));
             self.history.truncate(DAMAGE_HISTORY);
             trace!(rects = presented.len(), "partial redraw");
-            return buf.present_with_damage(&presented);
+            let result = buf.present_with_damage(&presented);
+            let times = FrameTimes {
+                buffer: buffered - started,
+                lock: locked - buffered,
+                copy: copied - locked,
+                present: copied.elapsed(),
+            };
+            self.render_stats.record(true, pixels, times);
+            return result;
         }
         if self.shown != Some(shown) {
             self.shown = Some(shown);
@@ -660,7 +744,16 @@ impl App {
             let hover = connbar::button_at(size.width, self.cursor);
             connbar::draw(&mut buf, size.width, size.height, hover);
         }
-        buf.present()
+        let copied = Instant::now();
+        let result = buf.present();
+        let times = FrameTimes {
+            buffer: buffered - started,
+            lock: locked - buffered,
+            copy: copied - locked,
+            present: copied.elapsed(),
+        };
+        self.render_stats.record(false, w * h, times);
+        result
     }
 
     fn release_all_keys(&mut self) {
@@ -1155,6 +1248,7 @@ pub fn run(client: Client<Stream>, writer: Writer, opts: &Options) -> Result<(),
         partial_redraw: false,
         shown: None,
         history: VecDeque::new(),
+        render_stats: RenderStats::default(),
         encodings: app_encodings,
         lossless_encodings,
         modifiers: ModifiersState::empty(),
