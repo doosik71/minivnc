@@ -594,7 +594,16 @@ impl<'a> Session<'a> {
 
     fn set_encodings(&mut self, encodings: &[i32]) -> SetEncodingsActions {
         let before = self.ext;
+        let fidelity = |p: &EncodingPrefs| (p.tight.quality, p.tight.subsampling);
+        let before_fidelity = fidelity(&self.prefs);
         self.prefs.apply(encodings);
+        // A client changing JPEG quality asks for the same pixels at a
+        // different fidelity: that is how the viewer's lossless refresh
+        // works. What it has no longer matches the comparison copy, so
+        // interframe comparison must not cull the next update.
+        if fidelity(&self.prefs) != before_fidelity {
+            self.first_compare = true;
+        }
         // As TurboVNC, automatic interframe comparison follows each
         // compression level the client sets.
         if self.shared.config.interframe.is_none()

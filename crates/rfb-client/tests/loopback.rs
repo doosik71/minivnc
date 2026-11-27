@@ -892,7 +892,10 @@ fn quick_resizes_keep_updates_on_the_framebuffer() {
     loop {
         let fb = client.framebuffer();
         let (w, h) = (fb.width(), fb.height());
-        client.request_update(true, Rect::new(0, 0, w, h)).unwrap();
+        // Not incremental: only a change answers an incremental request,
+        // and the feeder can stop just after the check below, leaving the
+        // client waiting for an update that never comes.
+        client.request_update(false, Rect::new(0, 0, w, h)).unwrap();
         wait_event(&mut client, |e| {
             matches!(
                 e,
@@ -900,7 +903,8 @@ fn quick_resizes_keep_updates_on_the_framebuffer() {
             )
             .then_some(())
         });
-        if feeder.is_finished() && (w, h) == small {
+        let fb = client.framebuffer();
+        if feeder.is_finished() && (fb.width(), fb.height()) == small {
             break;
         }
         assert!(

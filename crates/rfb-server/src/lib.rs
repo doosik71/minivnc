@@ -199,8 +199,10 @@ pub struct Config {
     /// Threads for Tight encoding, 1-4 (TurboVNC `-nthreads`; by default
     /// the number of CPUs, at most 4).
     pub encoder_threads: usize,
-    /// Interframe comparison (TurboVNC `-interframe`/`-nointerframe`);
-    /// `None` turns it on for clients asking for compression levels 5-8.
+    /// Interframe comparison (TurboVNC `-interframe`/`-nointerframe`).
+    /// `Some(true)`, the default, always compares; it cuts what a large
+    /// desktop sends and the viewer decodes. `None` is TurboVNC's policy:
+    /// compare only for clients asking for compression levels 5-8.
     pub interframe: Option<bool>,
     /// Automatic Lossless Refresh this long after the last update
     /// (TurboVNC `-alr`).
@@ -246,7 +248,7 @@ impl Default for Config {
             encoder_threads: std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(rfb_codec::tight::encoder::MAX_THREADS),
-            interframe: None,
+            interframe: Some(true),
             alr: None,
             alr_quality: None,
             alr_subsampling: Subsampling::S444,

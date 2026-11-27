@@ -66,8 +66,11 @@ usage: minivnc-server [:N] [options]
                         of CPUs, at most 4)
   -nomt                 encode with one thread
   -interframe           always compare each update with the previous one and
-                        send only the changed 256x256 blocks
-  -nointerframe         never do (default: for compression levels 5 and up)
+                        send only the changed 256x256 blocks (default)
+  -nointerframe         never do
+  -tvnccompat           use TurboVNC's defaults where MiniVNC's are tuned for
+                        speed: interframe comparison only for compression
+                        levels 5 and up
   -alr SECS             Automatic Lossless Refresh: resend what went out as
                         JPEG this long after the last update
   -alrqual Q            send the refresh as JPEG of quality Q (1-100) instead
@@ -167,6 +170,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     };
     let mut display = None;
     let mut rfbport = None;
+    let mut tvnc_compat = false;
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -234,6 +238,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "nomt" => opts.encoder_threads = 1,
             "interframe" => opts.interframe = Some(true),
             "nointerframe" => opts.interframe = Some(false),
+            "tvnccompat" => tvnc_compat = true,
             "alr" => {
                 let v = value(&arg)?;
                 let secs: f64 = v
@@ -276,6 +281,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
             "h" | "help" => return Err(String::new()),
             _ => return Err(format!("unknown option {arg}")),
         }
+    }
+    // Interframe comparison is on unless asked otherwise: it cuts what a
+    // large desktop sends and the viewer has to decode (docs/bench.md 6).
+    // -tvnccompat leaves it unset, which is TurboVNC's policy of comparing
+    // only for compression levels 5-8.
+    if opts.interframe.is_none() && !tvnc_compat {
+        opts.interframe = Some(true);
     }
     opts.port = match (rfbport, display) {
         (Some(p), _) => p,
@@ -538,6 +550,13 @@ mod tests {
         assert_eq!(parse(&["-nomt"]).unwrap().encoder_threads, 1);
         assert_eq!(parse(&["-alr", "0"]).unwrap().alr, None);
         assert_eq!(parse(&["-nointerframe"]).unwrap().interframe, Some(false));
+        // On by default; -tvnccompat leaves TurboVNC's compression-level rule.
+        assert_eq!(parse(&[]).unwrap().interframe, Some(true));
+        assert_eq!(parse(&["-tvnccompat"]).unwrap().interframe, None);
+        assert_eq!(
+            parse(&["-tvnccompat", "-interframe"]).unwrap().interframe,
+            Some(true)
+        );
         for bad in [["-nthreads", "5"], ["-alrqual", "0"], ["-alrsamp", "3X"]] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }

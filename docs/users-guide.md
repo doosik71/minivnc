@@ -180,7 +180,14 @@ minivnc-server :1 -display :1 -rfbauth "$HOME/.vnc/passwd" -nthreads 4 -profile
 
 -nthreads는 1~4이고 사용 가능한 CPU 수로 제한된다. -nomt는 1개이다. 기본 -deferupdate는 1ms이다. 값을 무조건 줄이면 업데이트/CPU가 증가할 수 있다.
 
-Interframe은 기본 자동이며 CL 5 이상에서 켜는 정책이다. -interframe/-nointerframe으로 강제한다. ALR는 기본 off이고 -alr 1처럼 지정하면 JPEG로 보낸 영역을 일정 대기 후 기본 무손실로 갱신한다. -alrqual을 지정하면 갱신도 JPEG이므로 완전 무손실이 아니다. 실제 갱신 타이머는 혼잡 제어의 RTT에 따라 연장될 수 있다.
+Interframe은 MiniVNC에서 기본으로 켠다. TurboVNC는 CL 5 이상에서만 켜므로, 그 정책이 필요하면 -tvnccompat를 쓴다. -interframe/-nointerframe으로 강제할 수도 있다. 켜면 클라이언트마다 화면 크기만큼의 비교용 사본을 가진다(5120x2160에서 약 44 MB). ALR는 기본 off이고 -alr 1처럼 지정하면 JPEG로 보낸 영역을 일정 대기 후 기본 무손실로 갱신한다. -alrqual을 지정하면 갱신도 JPEG이므로 완전 무손실이 아니다. 실제 갱신 타이머는 혼잡 제어의 RTT에 따라 연장될 수 있다.
+
+4K 이상(3840x2160, 5120x2160 등)을 원격으로 쓸 때는 **뷰어의 디코딩 속도**가 서버 CPU나 링크 대역폭보다 먼저 한계에 닿는다. 기본으로 켜 둔 interframe 비교가 여기에 가장 크게 작용한다. 화질을 바꾸지 않고도 바뀌지 않은 타일을 보내지 않으므로, 측정에서 텍스트 부하의 대역폭이 16배, 뷰어 디코딩이 38배 줄었다. 수치는 `docs/bench.md` 6절에 있다.
+
+```bash
+# 전송량을 더 줄여야 하면 뷰어에서:
+minivnc-viewer server-host:1 -Quality=80 -Subsampling=2X -CompressLevel=6
+```
 
 ## 6. 인증과 암호화
 

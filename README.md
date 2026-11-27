@@ -221,7 +221,8 @@ minivnc-passwd -o -display :1      # -v: view-only OTP도, -c: 지우기
 #   -noflowcontrol, -noremoteresize, -maxclipboard BYTES, -noclipboardsend,
 #   -noclipboardrecv, -noprimarysync
 # 성능(TurboVNC와 같은 옵션): -nthreads N / -nomt (Tight 인코딩 스레드),
-#   -interframe / -nointerframe (기본: CL 5 이상에서 켬),
+#   -interframe / -nointerframe (기본: 켬. TurboVNC는 CL 5 이상에서만 켜며,
+#     -tvnccompat로 그 정책을 쓴다),
 #   -alr SECS [-alrqual Q] [-alrsamp 1X|2X|4X|Gray] (JPEG 영역 무손실 재전송),
 #   -profile (5초마다 업데이트·인코딩·캡처 통계)
 # 인코딩: Tight, ZRLE, Hextile, Raw (클라이언트가 고른 것). 같은 포트에서
